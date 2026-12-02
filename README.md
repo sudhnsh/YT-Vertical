@@ -1,6 +1,6 @@
 # YT Portrait (FOSS)
 
-An open-source Android YouTube client that adapts horizontal (16:9) videos into a vertical (9:16) portrait viewing experience using on-device reframing, inspired by Netflix's multi-ratio video resizing architecture.
+An open-source Android YouTube client that adapts horizontal (16:9) videos into a vertical (9:16) portrait viewing experience using on-device reframing, inspired by Netflix's [Multi-Ratio Video Resizing for Mobile Feed and Marketing](https://netflixtechblog.com/multi-ratio-video-resizing-for-mobile-feed-and-marketing-2e6b42810f49) architecture.
 
 ## Features (Phase 1)
 - **No Google Play Services / No Official API Key:** Powered by [NewPipeExtractor](https://github.com/TeamNewPipe/NewPipeExtractor) (`v0.27.1`) with a custom `OkHttp` downloader.
