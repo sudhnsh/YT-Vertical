@@ -22,8 +22,8 @@ enum class DeviceTier(
     ),
     HIGH(
         label = "High-End (> 8 GB RAM)",
-        targetMlFps = 6,
-        description = "5–6 FPS reframing + active-speaker/saliency",
+        targetMlFps = 10,
+        description = "10 FPS reframing + active-speaker/saliency",
     ),
 }
 

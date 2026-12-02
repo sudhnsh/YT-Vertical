@@ -8,7 +8,7 @@ An open-source Android YouTube client that adapts horizontal (16:9) videos into 
 - **Device-Aware Performance Tiering:** Automatically profiles device RAM and thermal state:
   - `< 4 GB` RAM: **1 FPS** ML/shot processing + proactive low-end warning before playback.
   - `4–8 GB` RAM: **5 FPS** processing.
-  - `> 8 GB` RAM: **5–6 FPS** processing.
+  - `> 8 GB` RAM: **10 FPS** processing (with automatic thermal step-down if needed).
 
 ## Building
 ```bash
