@@ -44,6 +44,10 @@ android {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
     }
+
+    androidResources {
+        noCompress += "tflite"
+    }
 }
 
 dependencies {
@@ -69,4 +73,7 @@ dependencies {
     // NewPipeExtractor (GPLv3) + OkHttp
     implementation(libs.newpipe.extractor)
     implementation(libs.okhttp)
+
+    // MediaPipe Tasks Vision (Apache 2.0, offline BlazeFace)
+    implementation(libs.mediapipe.tasks.vision)
 }

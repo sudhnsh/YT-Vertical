@@ -10,8 +10,15 @@ import android.os.Handler
 import android.os.Looper
 import android.view.Surface
 import com.foss.ytportrait.FramingMode
+import com.foss.ytportrait.reframe.AnchorStabilizer
+import com.foss.ytportrait.reframe.DetectedFaceBox
+import com.foss.ytportrait.reframe.FaceBoxDetector
+import com.foss.ytportrait.reframe.LipMovementTracker
+import com.foss.ytportrait.reframe.NormalizedBox
 import com.foss.ytportrait.reframe.OneEuroFilter
+import com.foss.ytportrait.reframe.ReframeTimeline
 import com.foss.ytportrait.reframe.ShotBoundaryDetector
+import kotlin.math.abs
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -29,6 +36,8 @@ class VirtualCameraGLSurfaceView(
     context: Context,
     private val onSurfaceReady: (Surface) -> Unit,
     private val onCutDetected: (() -> Unit)? = null,
+    private val onAnchorChanged: ((Int, Float) -> Unit)? = null,
+    private val onFacesUpdated: ((List<DetectedFaceBox>) -> Unit)? = null,
 ) : GLSurfaceView(context) {
 
     private val renderer: VirtualCameraRenderer
@@ -36,9 +45,12 @@ class VirtualCameraGLSurfaceView(
     init {
         setEGLContextClientVersion(2)
         renderer = VirtualCameraRenderer(
+            context = context.applicationContext,
             requestRender = { requestRender() },
             onSurfaceReady = onSurfaceReady,
             onCutDetected = onCutDetected,
+            onAnchorChanged = onAnchorChanged,
+            onFacesUpdated = onFacesUpdated,
         )
         setRenderer(renderer)
         renderMode = RENDERMODE_CONTINUOUSLY
@@ -70,30 +82,56 @@ class VirtualCameraGLSurfaceView(
         renderer.resetFilters()
     }
 
+    fun setReframeTimeline(timeline: ReframeTimeline?) {
+        renderer.reframeTimeline = timeline
+    }
+
+    fun setPlaybackPositionMs(positionMs: Long) {
+        renderer.playbackPositionMs = positionMs
+    }
+
+    fun setAnchorThreshold(thresholdFraction: Float) {
+        renderer.setAnchorThreshold(thresholdFraction)
+    }
+
     fun release() {
         renderer.release()
     }
 }
 
 private class VirtualCameraRenderer(
+    context: Context,
     private val requestRender: () -> Unit,
     private val onSurfaceReady: (Surface) -> Unit,
     private val onCutDetected: (() -> Unit)?,
+    private val onAnchorChanged: ((Int, Float) -> Unit)?,
+    private val onFacesUpdated: ((List<DetectedFaceBox>) -> Unit)?,
 ) : GLSurfaceView.Renderer {
 
     @Volatile var framingMode: FramingMode = FramingMode.SMART_PORTRAIT
-    @Volatile var targetMlFps: Int = 5
+    @Volatile var targetMlFps: Int = 10
     @Volatile var videoAspect: Float = 16f / 9f
     @Volatile var manualOverride: Boolean = false
     @Volatile var manualCenterX: Float = 0.5f
     @Volatile var manualZoom: Float = 1.0f
+    @Volatile var reframeTimeline: ReframeTimeline? = null
+    @Volatile var playbackPositionMs: Long = 0L
+    private var lastHandledCutMs: Long = -1L
 
     private var viewWidth: Int = 1080
     private var viewHeight: Int = 1920
 
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val centerXFilter = OneEuroFilter(minCutoff = 1.1f, beta = 0.08f, deadzone = 0.025f)
+    private val centerXFilter = OneEuroFilter(minCutoff = 1.1f, beta = 0.08f, deadzone = 0.01f)
+    private val anchorStabilizer = AnchorStabilizer()
     private val shotDetector = ShotBoundaryDetector(SAMPLE_W, SAMPLE_H)
+    private val faceDetector = FaceBoxDetector(context, SAMPLE_W, SAMPLE_H)
+    private val lipTracker = LipMovementTracker(SAMPLE_W, SAMPLE_H)
+    private var lastReportedAnchorIndex = anchorStabilizer.currentAnchorIndex
+    private var lastSpeakerCenterX = 0.5f
+    private var lastSpeakerTimeMs = 0L
+    @Volatile private var lastDetectedVideoFaces: List<DetectedFaceBox> = emptyList()
+    private var lastReportedScreenFaces: List<DetectedFaceBox> = emptyList()
 
     @OptIn(ExperimentalCoroutinesApi::class)
     private val analysisDispatcher = Dispatchers.Default.limitedParallelism(1)
@@ -127,9 +165,27 @@ private class VirtualCameraRenderer(
             position(0)
         }
 
+    fun setAnchorThreshold(thresholdFraction: Float) {
+        anchorStabilizer.changeThreshold = thresholdFraction.coerceIn(0f, 0.45f)
+    }
+
     fun resetFilters() {
-        centerXFilter.reset(0.5f)
+        lastHandledCutMs = -1L
+        lastSpeakerTimeMs = 0L
+        anchorStabilizer.reset(0.5f)
+        centerXFilter.reset(anchorStabilizer.currentAnchorX)
         shotDetector.reset()
+        lipTracker.reset()
+        notifyAnchorIfChanged()
+    }
+
+    private fun notifyAnchorIfChanged() {
+        val idx = anchorStabilizer.currentAnchorIndex
+        if (idx != lastReportedAnchorIndex) {
+            lastReportedAnchorIndex = idx
+            val anchorX = anchorStabilizer.currentAnchorX
+            onAnchorChanged?.let { cb -> mainHandler.post { cb(idx, anchorX) } }
+        }
     }
 
     override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
@@ -176,8 +232,28 @@ private class VirtualCameraRenderer(
 
         val nowNs = System.nanoTime()
 
-        // Throttled 1-10 FPS frame sampling for ShotBoundaryDetector (and Phase 3 ML)
-        if (gotNewFrame && framingMode == FramingMode.SMART_PORTRAIT && !manualOverride) {
+        // Prefer 1.5s look-ahead timeline decisions when available; fall back to causal FBO analysis
+        var usedLookAhead = false
+        if (framingMode == FramingMode.SMART_PORTRAIT && !manualOverride) {
+            val decision = reframeTimeline?.getDecisionFor(playbackPositionMs)
+            if (decision != null) {
+                usedLookAhead = true
+                if (decision.isShotCut && decision.cutTimestampMs != lastHandledCutMs) {
+                    lastHandledCutMs = decision.cutTimestampMs
+                    val snappedX = anchorStabilizer.update(decision.suggestedCenterX, isShotCut = true)
+                    centerXFilter.reset(snappedX)
+                    notifyAnchorIfChanged()
+                    onCutDetected?.let { cb -> mainHandler.post(cb) }
+                } else {
+                    val stabilizedX = anchorStabilizer.update(decision.suggestedCenterX, isShotCut = false)
+                    centerXFilter.setTarget(stabilizedX)
+                    notifyAnchorIfChanged()
+                }
+            }
+        }
+
+        // Throttled 1-10 FPS frame sampling for ShotBoundaryDetector + MediaPipe FaceDetector
+        if (!usedLookAhead && gotNewFrame) {
             val minIntervalNs = 1_000_000_000L / targetMlFps.coerceAtLeast(1)
             if (nowNs - lastSampleTimeNs >= minIntervalNs && isAnalyzing.compareAndSet(false, true)) {
                 lastSampleTimeNs = nowNs
@@ -206,6 +282,7 @@ private class VirtualCameraRenderer(
         val uCropRectLoc = GLES20.glGetUniformLocation(screenProgram, "uCropRect")
         val uFitRatioLoc = GLES20.glGetUniformLocation(screenProgram, "uFitRatio")
 
+        val screenFaces: List<DetectedFaceBox>
         if (framingMode == FramingMode.SMART_PORTRAIT) {
             GLES20.glUniform1i(uModeLoc, 0)
             val zoom = if (manualOverride) manualZoom else 1.0f
@@ -218,11 +295,66 @@ private class VirtualCameraRenderer(
             val minV = 0.5f - cropH * 0.5f
             GLES20.glUniform4f(uCropRectLoc, minU, minV, cropW, cropH)
             GLES20.glUniform1f(uFitRatioLoc, 1.0f)
+
+            screenFaces = lastDetectedVideoFaces.mapNotNull { face ->
+                val l = (face.left - minU) / cropW
+                val r = (face.right - minU) / cropW
+                val t = (face.top - minV) / cropH
+                val b = (face.bottom - minV) / cropH
+                if (r <= 0f || l >= 1f || b <= 0f || t >= 1f) null
+                else {
+                    val mappedMouth = face.mouthBox?.let { m ->
+                        NormalizedBox(
+                            left = (m.left - minU) / cropW,
+                            top = (m.top - minV) / cropH,
+                            right = (m.right - minU) / cropW,
+                            bottom = (m.bottom - minV) / cropH,
+                        )
+                    }
+                    DetectedFaceBox(
+                        left = l,
+                        top = t,
+                        right = r,
+                        bottom = b,
+                        confidence = face.confidence,
+                        mouthBox = mappedMouth,
+                        lipScore = face.lipScore,
+                        isSpeaking = face.isSpeaking,
+                    )
+                }
+            }
         } else {
             GLES20.glUniform1i(uModeLoc, 1)
             val fitHeightRatio = (viewAspect / videoAspect).coerceIn(0.15f, 1.0f)
             GLES20.glUniform4f(uCropRectLoc, 0f, 0f, 1f, 1f)
             GLES20.glUniform1f(uFitRatioLoc, fitHeightRatio)
+
+            val minY = 0.5f - fitHeightRatio * 0.5f
+            screenFaces = lastDetectedVideoFaces.map { face ->
+                val mappedMouth = face.mouthBox?.let { m ->
+                    NormalizedBox(
+                        left = m.left,
+                        top = minY + m.top * fitHeightRatio,
+                        right = m.right,
+                        bottom = minY + m.bottom * fitHeightRatio,
+                    )
+                }
+                DetectedFaceBox(
+                    left = face.left,
+                    top = minY + face.top * fitHeightRatio,
+                    right = face.right,
+                    bottom = minY + face.bottom * fitHeightRatio,
+                    confidence = face.confidence,
+                    mouthBox = mappedMouth,
+                    lipScore = face.lipScore,
+                    isSpeaking = face.isSpeaking,
+                )
+            }
+        }
+
+        if (screenFaces != lastReportedScreenFaces) {
+            lastReportedScreenFaces = screenFaces
+            onFacesUpdated?.let { cb -> mainHandler.post { cb(screenFaces) } }
         }
 
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
@@ -254,12 +386,37 @@ private class VirtualCameraRenderer(
 
         analysisScope.launch {
             try {
-                val result = shotDetector.analyzeRgba(rgbaScratch)
-                if (result.isShotCut) {
-                    centerXFilter.reset(result.suggestedCenterX)
-                    onCutDetected?.let { cb -> mainHandler.post(cb) }
-                } else if (result.motionEnergy > 0.015f) {
-                    centerXFilter.setTarget(result.suggestedCenterX)
+                val nowMs = System.currentTimeMillis()
+                val result = shotDetector.analyzeRgba(rgbaScratch, nowMs)
+                val rawFaces = faceDetector.detectRgba(rgbaScratch)
+                val faces = lipTracker.evaluate(rgbaScratch, rawFaces, result.isShotCut)
+                lastDetectedVideoFaces = faces
+
+                if (framingMode == FramingMode.SMART_PORTRAIT && !manualOverride) {
+                    val activeSpeaker = faces.filter { it.isSpeaking }.maxByOrNull { it.lipScore }
+                    val targetFace = when {
+                        activeSpeaker != null -> {
+                            lastSpeakerCenterX = activeSpeaker.centerX
+                            lastSpeakerTimeMs = nowMs
+                            activeSpeaker
+                        }
+                        nowMs - lastSpeakerTimeMs < SPEAKER_HOLD_MS && faces.isNotEmpty() -> {
+                            faces.minByOrNull { abs(it.centerX - lastSpeakerCenterX) }
+                        }
+                        else -> faces.firstOrNull()
+                    }
+                    val candidateX = targetFace?.centerX ?: result.suggestedCenterX
+                    if (result.isShotCut) {
+                        lastSpeakerTimeMs = 0L
+                        val snappedX = anchorStabilizer.update(candidateX, isShotCut = true)
+                        centerXFilter.reset(snappedX)
+                        notifyAnchorIfChanged()
+                        onCutDetected?.let { cb -> mainHandler.post(cb) }
+                    } else if (targetFace != null || result.motionEnergy > 0.015f) {
+                        val stabilizedX = anchorStabilizer.update(candidateX, isShotCut = false)
+                        centerXFilter.setTarget(stabilizedX)
+                        notifyAnchorIfChanged()
+                    }
                 }
             } finally {
                 isAnalyzing.set(false)
@@ -331,13 +488,15 @@ private class VirtualCameraRenderer(
 
     fun release() {
         analysisScope.cancel()
+        faceDetector.close()
         videoSurface?.release()
         surfaceTexture?.release()
     }
 
     companion object {
-        private const val SAMPLE_W = 160
-        private const val SAMPLE_H = 90
+        private const val SAMPLE_W = 480
+        private const val SAMPLE_H = 270
+        private const val SPEAKER_HOLD_MS = 1_200L
 
         private val QUAD_DATA = floatArrayOf(
             -1f, -1f, 0f, 0f,

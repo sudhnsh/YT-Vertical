@@ -14,6 +14,7 @@ data class PlayableStream(
     val audioUrl: String?,
     val isMuxed: Boolean,
     val resolution: String,
+    val lookaheadVideoUrl: String? = null,
 )
 
 class NewPipeRepository {
@@ -44,6 +45,13 @@ class NewPipeRepository {
                     .filter { it.content != null }
                     .maxByOrNull { it.averageBitrate }
 
+                val lookaheadVideo = info.videoOnlyStreams
+                    .filter { it.content != null }
+                    .minByOrNull { stream ->
+                        val h = parseHeight(stream.resolution)
+                        if (h > 0) h else Int.MAX_VALUE
+                    }
+
                 if (bestVideo != null && bestAudio != null) {
                     PlayableStream(
                         title = info.name ?: "Untitled",
@@ -52,6 +60,7 @@ class NewPipeRepository {
                         audioUrl = bestAudio.content,
                         isMuxed = false,
                         resolution = bestVideo.resolution ?: "Adaptive",
+                        lookaheadVideoUrl = lookaheadVideo?.content ?: bestVideo.content,
                     )
                 } else {
                     val muxed = info.videoStreams
@@ -66,6 +75,7 @@ class NewPipeRepository {
                         audioUrl = null,
                         isMuxed = true,
                         resolution = muxed.resolution ?: "Muxed",
+                        lookaheadVideoUrl = lookaheadVideo?.content,
                     )
                 }
             }

@@ -2,6 +2,9 @@ package com.foss.ytportrait.device
 
 import android.app.ActivityManager
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.os.BatteryManager
 import android.os.Build
 import android.os.PowerManager
 
@@ -12,13 +15,13 @@ enum class DeviceTier(
 ) {
     LOW(
         label = "Low-End (< 4 GB RAM)",
-        targetMlFps = 1,
-        description = "1 FPS reframing to preserve UI responsiveness",
+        targetMlFps = 10,
+        description = "10 FPS reframing (low-RAM device)",
     ),
     MID(
         label = "Mid-Range (4–8 GB RAM)",
-        targetMlFps = 5,
-        description = "5 FPS quantized face/shot reframing",
+        targetMlFps = 10,
+        description = "10 FPS quantized face/shot reframing",
     ),
     HIGH(
         label = "High-End (> 8 GB RAM)",
@@ -81,5 +84,12 @@ class DeviceCapabilityProfiler(private val context: Context) {
             PowerManager.THERMAL_STATUS_MODERATE -> ThermalState.MODERATE_WARNING
             else -> ThermalState.SEVERE_THROTTLE
         }
+    }
+
+    fun currentTemperatureCelsius(): Float? {
+        val intent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            ?: return null
+        val tempTenths = intent.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, Int.MIN_VALUE)
+        return if (tempTenths > 0) tempTenths / 10f else null
     }
 }
